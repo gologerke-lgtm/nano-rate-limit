@@ -1,19 +1,19 @@
 # nano-rate-limit
 
-Zero-dependency Node.js **Token-Bucket & Sliding-Window Rate Limiter, Reverse-Proxy Guard & Live Traffic Simulator**.
+Zero-dependency token-bucket and sliding-window rate limiter library and HTTP reverse proxy gateway for Node.js.
 
-## Quick Start
+## Features
+- **Token Bucket & Sliding Window Algorithms**: Choose burst-friendly token buckets or strict rolling time windows.
+- **IETF RateLimit Headers**: Emits `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, and `Retry-After` on `429 Too Many Requests`.
+- **Per-Client Keying**: Automatically partitions limits by `x-api-key`, `x-forwarded-for`, or client IP.
+- **Live Stats Endpoint**: Monitor total, allowed, and throttled requests at `GET /_ratelimit/stats`.
 
+## Usage
 ```bash
-# Start live traffic simulator & rate-limit guard on http://localhost:5100
-node src/cli.js --port 5100 --capacity 10 --refill 2
-
-# Guard an upstream API service
-node src/cli.js --port 5100 --upstream http://localhost:4900
+node bin/cli.js --port 8100 --target http://127.0.0.1:3000 --mode token-bucket --capacity 10 --refill 2
 ```
 
-## Run Tests
-
+## Testing
 ```bash
 npm test
 ```

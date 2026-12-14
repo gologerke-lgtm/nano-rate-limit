@@ -1,14 +1,24 @@
 {
   "name": "nano-rate-limit",
   "version": "1.0.0",
-  "description": "Zero-dependency Node.js Token-Bucket & Sliding-Window Rate Limiter, Reverse-Proxy Guard & Live Traffic Dashboard",
+  "description": "Zero-dependency token-bucket and sliding-window rate limiter library and HTTP reverse proxy gateway",
   "main": "src/limiter.js",
   "bin": {
-    "nano-limit": "src/cli.js"
+    "nano-ratelimit": "bin/cli.js"
   },
   "scripts": {
-    "start": "node src/cli.js",
-    "test": "node --test"
+    "test": "node --test tests/*.test.js"
   },
-  "license": "MIT"
+  "keywords": [
+    "rate-limit",
+    "token-bucket",
+    "sliding-window",
+    "throttle",
+    "http",
+    "zero-dependency"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  }
 }

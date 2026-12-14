@@ -1,84 +1,191 @@
+const http = require("node:http");
+const { URL } = require("node:url");
+
 class TokenBucketLimiter {
-  constructor({ capacity = 10, refillPerSec = 2 } = {}) {
-    this.capacity = Math.max(1, Number(capacity));
-    this.refillPerSec = Math.max(0.1, Number(refillPerSec));
+  constructor(opts = {}) {
+    this.capacity = Math.max(1, Number(opts.capacity ?? 10));
+    this.refillPerSec = Math.max(0.001, Number(opts.refillPerSec ?? 2));
     this.buckets = new Map();
   }
 
-  consume(key = "default", cost = 1) {
-    const now = Date.now();
-    let entry = this.buckets.get(key);
-    if (!entry) {
-      entry = { tokens: this.capacity, lastRefill: now };
-      this.buckets.set(key, entry);
+  consume(key = "default", tokens = 1, now = Date.now()) {
+    let bucket = this.buckets.get(key);
+    if (!bucket) {
+      bucket = { tokens: this.capacity, lastRefill: now };
+      this.buckets.set(key, bucket);
     }
 
-    const elapsedSec = (now - entry.lastRefill) / 1000;
-    entry.tokens = Math.min(this.capacity, entry.tokens + elapsedSec * this.refillPerSec);
-    entry.lastRefill = now;
+    const elapsedSec = Math.max(0, (now - bucket.lastRefill) / 1000);
+    if (elapsedSec > 0) {
+      bucket.tokens = Math.min(this.capacity, bucket.tokens + elapsedSec * this.refillPerSec);
+      bucket.lastRefill = now;
+    }
 
-    if (entry.tokens >= cost) {
-      entry.tokens -= cost;
+    if (bucket.tokens >= tokens) {
+      bucket.tokens -= tokens;
+      const resetSec = Math.ceil((this.capacity - bucket.tokens) / this.refillPerSec);
       return {
         allowed: true,
-        remaining: Math.floor(entry.tokens),
         limit: this.capacity,
+        remaining: Math.floor(bucket.tokens),
+        resetSec,
         retryAfterSec: 0
       };
     }
 
-    const needed = cost - entry.tokens;
+    const deficit = tokens - bucket.tokens;
+    const retryAfterSec = Math.max(1, Math.ceil(deficit / this.refillPerSec));
     return {
       allowed: false,
-      remaining: 0,
       limit: this.capacity,
-      retryAfterSec: Number((needed / this.refillPerSec).toFixed(2))
+      remaining: 0,
+      resetSec: retryAfterSec,
+      retryAfterSec
     };
   }
 
-  reset() {
-    this.buckets.clear();
+  reset(key) {
+    if (key) this.buckets.delete(key);
+    else this.buckets.clear();
   }
 }
 
 class SlidingWindowLimiter {
-  constructor({ maxRequests = 10, windowMs = 10000 } = {}) {
-    this.maxRequests = Math.max(1, Number(maxRequests));
-    this.windowMs = Math.max(100, Number(windowMs));
-    this.logs = new Map();
+  constructor(opts = {}) {
+    this.limit = Math.max(1, Number(opts.limit ?? 60));
+    this.windowMs = Math.max(100, Number(opts.windowMs ?? 60000));
+    this.hits = new Map();
   }
 
-  consume(key = "default") {
-    const now = Date.now();
+  consume(key = "default", now = Date.now()) {
     const cutoff = now - this.windowMs;
-    let timestamps = this.logs.get(key) || [];
-    timestamps = timestamps.filter((t) => t > cutoff);
+    let timestamps = this.hits.get(key) || [];
+    timestamps = timestamps.filter((ts) => ts > cutoff);
 
-    if (timestamps.length < this.maxRequests) {
+    if (timestamps.length < this.limit) {
       timestamps.push(now);
-      this.logs.set(key, timestamps);
+      this.hits.set(key, timestamps);
+      const oldest = timestamps[0] ?? now;
+      const resetSec = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000));
       return {
         allowed: true,
-        remaining: this.maxRequests - timestamps.length,
-        limit: this.maxRequests,
+        limit: this.limit,
+        remaining: this.limit - timestamps.length,
+        resetSec,
         retryAfterSec: 0
       };
     }
 
-    this.logs.set(key, timestamps);
+    this.hits.set(key, timestamps);
     const oldest = timestamps[0];
-    const retryAfterSec = Number(((oldest + this.windowMs - now) / 1000).toFixed(2));
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000));
     return {
       allowed: false,
+      limit: this.limit,
       remaining: 0,
-      limit: this.maxRequests,
-      retryAfterSec: Math.max(0.01, retryAfterSec)
+      resetSec: retryAfterSec,
+      retryAfterSec
     };
   }
 
-  reset() {
-    this.logs.clear();
+  reset(key) {
+    if (key) this.hits.delete(key);
+    else this.hits.clear();
   }
 }
 
-module.exports = { TokenBucketLimiter, SlidingWindowLimiter };
+class RateLimitGateway {
+  constructor(opts = {}) {
+    if (!opts.target) throw new Error("target URL is required");
+    this.target = new URL(opts.target);
+    this.port = Number(opts.port ?? 8100);
+    this.limiter = opts.limiter || new TokenBucketLimiter({
+      capacity: opts.capacity ?? 10,
+      refillPerSec: opts.refillPerSec ?? 2
+    });
+    this.stats = { total: 0, allowed: 0, throttled: 0 };
+    this.server = http.createServer((req, res) => this.#handle(req, res));
+  }
+
+  #extractKey(req) {
+    const apiKey = req.headers["x-api-key"];
+    if (typeof apiKey === "string" && apiKey.trim()) return "key:" + apiKey.trim();
+    const forwarded = req.headers["x-forwarded-for"];
+    if (typeof forwarded === "string" && forwarded.trim()) {
+      return "ip:" + forwarded.split(",")[0].trim();
+    }
+    return "ip:" + (req.socket.remoteAddress || "unknown");
+  }
+
+  #handle(req, res) {
+    if (req.url === "/_ratelimit/stats" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ target: this.target.origin, stats: this.stats }));
+      return;
+    }
+
+    this.stats.total += 1;
+    const clientKey = this.#extractKey(req);
+    const verdict = this.limiter.consume(clientKey);
+
+    const rateHeaders = {
+      "ratelimit-limit": String(verdict.limit),
+      "ratelimit-remaining": String(verdict.remaining),
+      "ratelimit-reset": String(verdict.resetSec)
+    };
+
+    if (!verdict.allowed) {
+      this.stats.throttled += 1;
+      res.writeHead(429, {
+        ...rateHeaders,
+        "retry-after": String(verdict.retryAfterSec),
+        "content-type": "application/json"
+      });
+      res.end(JSON.stringify({
+        error: "Too Many Requests",
+        retryAfterSec: verdict.retryAfterSec
+      }));
+      return;
+    }
+
+    this.stats.allowed += 1;
+    const upstreamUrl = new URL(req.url || "/", this.target);
+    const proxyReq = http.request({
+      hostname: upstreamUrl.hostname,
+      port: upstreamUrl.port || 80,
+      path: upstreamUrl.pathname + upstreamUrl.search,
+      method: req.method,
+      headers: { ...req.headers, host: this.target.host }
+    }, (proxyRes) => {
+      res.writeHead(proxyRes.statusCode || 502, {
+        ...proxyRes.headers,
+        ...rateHeaders
+      });
+      proxyRes.pipe(res);
+    });
+
+    proxyReq.on("error", (err) => {
+      if (!res.headersSent) {
+        res.writeHead(502, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Upstream error", message: err.message }));
+      }
+    });
+
+    req.pipe(proxyReq);
+  }
+
+  start() {
+    return new Promise((resolve) => {
+      this.server.listen(this.port, () => resolve(this.server.address()));
+    });
+  }
+
+  stop() {
+    return new Promise((resolve) => {
+      this.server.closeAllConnections?.();
+      this.server.close(() => resolve());
+    });
+  }
+}
+
+module.exports = { TokenBucketLimiter, SlidingWindowLimiter, RateLimitGateway };
